@@ -16,6 +16,7 @@ from core.datetimes.ad_datetime import AdDate
 from core.models import ExtendableModel, HistoryModel, User, HistoryBusinessModel
 from core.services.utils import model_representation, output_exception
 from core.utils import to_json_safe_value
+from deduplication.column_paths import check_field_path
 from deduplication.validations import CreateDeduplicationReviewTasksValidation, \
     CreateDeduplicationPaymentReviewTasksValidation
 from individual.models import Individual
@@ -270,6 +271,10 @@ class CreateDeduplicationPaymentReviewTasksService:
         return fields_to_exclude
 
 
+# The Individual columns the benefit summary reads through BenefitConsumption.individual.
+BENEFIT_INDIVIDUAL_COLUMNS = ('first_name', 'last_name', 'dob')
+
+
 def get_beneficiary_duplication_aggregation(columns: List[str] = None, benefit_plan_id: str = None):
     if not columns:
         raise ValueError("At least one column required")
@@ -289,6 +294,15 @@ def get_benefit_consumption_duplication_aggregation(columns: List[str] = None, p
         raise ValueError("Payment Cycle not specified")
 
     db_columns, json_keys = _resolve_columns(Individual, columns)
+    # The aggregation reads these paths from BenefitConsumption rows (see
+    # get_duplication_benefit_aggregation): validate them there too.
+    for column in db_columns:
+        check_field_path(
+            BenefitConsumption,
+            f'individual__{column}' if column in BENEFIT_INDIVIDUAL_COLUMNS else column,
+        )
+    for key in json_keys:
+        check_field_path(BenefitConsumption, f'individual__json_ext__{key}')
     benefit_consumption_ids = PayrollBenefitConsumption.objects.filter(
         payroll__payment_cycle_id=payment_cycle_id,
         payroll__status=PayrollStatus.PENDING_APPROVAL
@@ -345,9 +359,13 @@ def _resolve_columns(model: Union[Type[ExtendableModel], Type[HistoryModel]], co
     fields = []
     json_fields = []
     for column in columns:
+        # Validate the whole path, not only its first segment (OP-3353, CVE-2026-82492):
+        # a refused column raises deduplication.column_paths.FieldPathRefused, a ValueError.
         if _is_model_column(model, column.split('__', 1)[0]):
+            check_field_path(model, column)
             fields.append(column)
         else:
+            check_field_path(model, f'json_ext__{column}')
             json_fields.append(column)
 
     return fields, json_fields
